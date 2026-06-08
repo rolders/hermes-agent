@@ -31,6 +31,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+import shutil
+from pathlib import Path
 from typing import Any, Optional
 
 from tools.registry import registry, tool_error
@@ -127,6 +130,134 @@ def _stamp_worker_session_metadata(
     stamped = dict(metadata or {})
     stamped["worker_session_id"] = session_id
     return stamped
+
+
+_ARTIFACT_SAFE_SEGMENT_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+
+
+def _safe_artifact_segment(value: Any, default: str) -> str:
+    text = str(value or "").strip()
+    text = _ARTIFACT_SAFE_SEGMENT_RE.sub("-", text)
+    text = text.strip("._-")
+    return text or default
+
+
+def _artifact_values(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value.strip()] if value.strip() else []
+    if isinstance(value, (list, tuple)):
+        return [str(item).strip() for item in value if str(item).strip()]
+    return []
+
+
+def _merge_artifact_values(*values: Any) -> list[str]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        for item in _artifact_values(value):
+            if item not in seen:
+                seen.add(item)
+                merged.append(item)
+    return merged
+
+
+def _unique_artifact_destination(dest_dir: Path, filename: str) -> Path:
+    safe_name = _safe_artifact_segment(filename, "artifact")
+    candidate = dest_dir / safe_name
+    if not candidate.exists():
+        return candidate
+    stem = candidate.stem or "artifact"
+    suffix = candidate.suffix
+    for idx in range(1, 1000):
+        candidate = dest_dir / f"{stem}-{idx}{suffix}"
+        if not candidate.exists():
+            return candidate
+    raise RuntimeError(f"could not allocate unique artifact path in {dest_dir}")
+
+
+def _resolve_artifact_source(raw_path: str) -> Path:
+    path = Path(raw_path).expanduser()
+    if path.is_absolute():
+        return path
+    workspace = os.environ.get("HERMES_KANBAN_WORKSPACE")
+    base = Path(workspace) if workspace else Path.cwd()
+    return base / path
+
+
+def _durable_artifact_root(kb, board: Optional[str], task_id: str) -> Path:
+    raw_board = board or os.environ.get("HERMES_KANBAN_BOARD")
+    if not raw_board:
+        try:
+            raw_board = kb.get_current_board()
+        except Exception:
+            raw_board = "default"
+    board_slug = _safe_artifact_segment(raw_board, "default").lower()
+    task_slug = _safe_artifact_segment(task_id, "task")
+    return kb.kanban_home() / "artifacts" / "kanban" / board_slug / task_slug
+
+
+def _materialize_artifacts(
+    kb,
+    task_id: str,
+    artifacts: list[str],
+    *,
+    board: Optional[str] = None,
+) -> tuple[list[str], list[dict[str, str]], list[dict[str, str]]]:
+    """Copy existing file artifacts out of scratch workspaces.
+
+    Scratch workspaces are deleted after successful completion, so a
+    completed-event payload must not point at files inside them. Missing
+    paths are preserved as-is so existing notifier warnings and recovery
+    workflows still have the exact path the worker reported.
+    """
+    if not artifacts:
+        return [], [], []
+
+    durable_base = kb.kanban_home() / "artifacts" / "kanban"
+    dest_dir = _durable_artifact_root(kb, board, task_id)
+    materialized: list[str] = []
+    sources: list[dict[str, str]] = []
+    errors: list[dict[str, str]] = []
+
+    for raw in artifacts:
+        src = _resolve_artifact_source(raw)
+        try:
+            resolved_src = src.resolve(strict=False)
+        except OSError:
+            resolved_src = src
+
+        try:
+            durable_resolved = durable_base.resolve(strict=False)
+            if resolved_src.is_relative_to(durable_resolved):
+                materialized.append(str(resolved_src))
+                continue
+        except OSError:
+            pass
+
+        if not src.is_file():
+            materialized.append(raw)
+            continue
+
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = _unique_artifact_destination(dest_dir, src.name)
+            shutil.copy2(src, dest)
+            copied = str(dest)
+            materialized.append(copied)
+            if copied != raw:
+                sources.append({"source": str(src), "artifact": copied})
+        except Exception as exc:
+            logger.warning(
+                "failed to materialize kanban artifact %s",
+                raw,
+                exc_info=True,
+            )
+            materialized.append(raw)
+            errors.append({"source": raw, "error": str(exc)})
+
+    return materialized, sources, errors
 
 
 def _enforce_worker_task_ownership(tid: str) -> Optional[str]:
@@ -404,6 +535,7 @@ def _handle_complete(args: dict, **kw) -> str:
     result = args.get("result")
     created_cards = args.get("created_cards")
     artifacts = args.get("artifacts")
+    board = args.get("board")
     if created_cards is not None:
         if isinstance(created_cards, str):
             # Accept a single id as a string for convenience.
@@ -429,33 +561,6 @@ def _handle_complete(args: dict, **kw) -> str:
         artifacts = [
             str(p).strip() for p in artifacts if str(p).strip()
         ]
-        # Carry the artifact list inside metadata so it rides the
-        # existing completed-event payload without a schema change at
-        # the DB layer.  The gateway notifier reads payload['artifacts']
-        # off the completion event and uploads each path as a native
-        # attachment.
-        if artifacts:
-            if metadata is None:
-                metadata = {}
-            elif not isinstance(metadata, dict):
-                return tool_error(
-                    f"metadata must be an object/dict, got "
-                    f"{type(metadata).__name__}"
-                )
-            # Don't overwrite an existing metadata.artifacts the worker
-            # passed manually — merge instead.
-            existing = metadata.get("artifacts")
-            if isinstance(existing, (list, tuple)):
-                merged: list[str] = []
-                seen: set[str] = set()
-                for item in list(existing) + artifacts:
-                    s = str(item).strip()
-                    if s and s not in seen:
-                        seen.add(s)
-                        merged.append(s)
-                metadata["artifacts"] = merged
-            else:
-                metadata["artifacts"] = artifacts
     if not (summary or result):
         return tool_error(
             "provide at least one of: summary (preferred), result"
@@ -464,8 +569,46 @@ def _handle_complete(args: dict, **kw) -> str:
         return tool_error(
             f"metadata must be an object/dict, got {type(metadata).__name__}"
         )
+    metadata_artifacts = []
+    metadata_artifact_path = None
+    metadata_artifact_paths = None
+    if isinstance(metadata, dict):
+        metadata_artifacts = metadata.get("artifacts")
+        metadata_artifact_path = metadata.get("artifact_path")
+        metadata_artifact_paths = metadata.get("artifact_paths")
+    merged_artifacts = _merge_artifact_values(
+        metadata_artifacts,
+        metadata_artifact_path,
+        metadata_artifact_paths,
+        artifacts,
+    )
+    # Carry artifact paths inside metadata so they ride the existing
+    # completed-event payload without a schema change at the DB layer.
+    # Existing files are first copied to a durable store because scratch
+    # workspaces are removed immediately after completion.
+    if merged_artifacts:
+        if metadata is None:
+            metadata = {}
+        try:
+            from hermes_cli import kanban_db as kb
+            durable_artifacts, artifact_sources, artifact_errors = (
+                _materialize_artifacts(kb, tid, merged_artifacts, board=board)
+            )
+        except Exception as exc:
+            logger.warning("failed to prepare kanban artifacts", exc_info=True)
+            durable_artifacts = merged_artifacts
+            artifact_sources = []
+            artifact_errors = [{"error": str(exc)}]
+        metadata["artifacts"] = durable_artifacts
+        if metadata_artifact_path is not None and durable_artifacts:
+            metadata["artifact_path"] = durable_artifacts[0]
+        if metadata_artifact_paths is not None:
+            metadata["artifact_paths"] = durable_artifacts
+        if artifact_sources:
+            metadata["artifact_sources"] = artifact_sources
+        if artifact_errors:
+            metadata["artifact_materialization_errors"] = artifact_errors
     metadata = _stamp_worker_session_metadata(tid, metadata)
-    board = args.get("board")
     try:
         kb, conn = _connect(board=board)
         try:

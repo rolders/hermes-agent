@@ -431,6 +431,89 @@ def test_complete_with_artifacts_lands_in_event_payload(worker_env):
         conn.close()
 
 
+def test_complete_copies_existing_artifacts_out_of_scratch_workspace(
+    worker_env, tmp_path
+):
+    """Existing artifact files are materialized before scratch cleanup.
+
+    Workers usually write reports into their task workspace. Since scratch
+    workspaces are removed on completion, the completed event must point at
+    the durable copy instead of the soon-to-be-deleted workspace path.
+    """
+    from hermes_cli import kanban_db as kb
+    from tools import kanban_tools as kt
+
+    workspace = tmp_path / ".hermes" / "kanban" / "workspaces" / worker_env
+    workspace.mkdir(parents=True)
+    report = workspace / "FNBOSS_PROJECT_OVERVIEW_REPORT.md"
+    report.write_text("# Report\n\nDurable handoff.\n")
+
+    conn = kb.connect()
+    try:
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks "
+                "SET workspace_kind = ?, workspace_path = ? "
+                "WHERE id = ?",
+                ("scratch", str(workspace), worker_env),
+            )
+    finally:
+        conn.close()
+
+    out = kt._handle_complete({
+        "summary": "wrote the report",
+        "artifacts": [str(report)],
+    })
+    assert json.loads(out)["ok"] is True
+
+    conn = kb.connect()
+    try:
+        events = kb.list_events(conn, worker_env)
+        completed = [e for e in events if e.kind == "completed"]
+        payload = completed[0].payload or {}
+        durable = payload.get("artifacts", [])[0]
+        assert durable != str(report)
+        assert "/artifacts/kanban/default/" in durable
+        assert durable.endswith("/FNBOSS_PROJECT_OVERVIEW_REPORT.md")
+        assert os.path.exists(durable)
+        assert open(durable).read() == "# Report\n\nDurable handoff.\n"
+        assert not workspace.exists()
+
+        run = kb.latest_run(conn, worker_env)
+        assert run.metadata.get("artifacts") == [durable]
+        assert run.metadata.get("artifact_sources") == [
+            {"source": str(report), "artifact": durable}
+        ]
+    finally:
+        conn.close()
+
+
+def test_complete_promotes_metadata_artifact_path(worker_env, tmp_path):
+    """Legacy singular metadata.artifact_path gets a durable artifacts list."""
+    from hermes_cli import kanban_db as kb
+    from tools import kanban_tools as kt
+
+    report = tmp_path / "overview.md"
+    report.write_text("overview")
+
+    out = kt._handle_complete({
+        "summary": "legacy artifact field",
+        "metadata": {"artifact_path": str(report)},
+    })
+    assert json.loads(out)["ok"] is True
+
+    conn = kb.connect()
+    try:
+        run = kb.latest_run(conn, worker_env)
+        durable = run.metadata.get("artifact_path")
+        assert durable
+        assert durable != str(report)
+        assert run.metadata.get("artifacts") == [durable]
+        assert os.path.exists(durable)
+    finally:
+        conn.close()
+
+
 def test_complete_artifacts_accepts_single_string(worker_env):
     """A bare string is auto-promoted to a single-element list for convenience."""
     from hermes_cli import kanban_db as kb

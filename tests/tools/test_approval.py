@@ -130,6 +130,77 @@ class TestSafeCommand:
         assert desc is None
 
 
+class TestHomeMediaCalibreGuard:
+    def test_home_media_blocks_direct_copy_into_calibre_library_even_with_yolo(self):
+        cmd = "ssh mediaagent@pmwb 'cp /tmp/book.epub /XIX/MEDIA/calibre_library/A/B/book.epub'"
+        with mock_patch.dict(
+            "os.environ",
+            {
+                "HERMES_HOME": "/home/harold/.hermes/profiles/home-media",
+                "HERMES_YOLO_MODE": "1",
+            },
+            clear=False,
+        ):
+            result = approval_module.check_all_command_guards(cmd, "local")
+
+        assert result["approved"] is False
+        assert "Calibre guard" in result["message"]
+
+    def test_home_media_allows_read_only_calibre_library_checks(self):
+        cmd = "ssh mediaagent@pmwb 'find /XIX/MEDIA/calibre_library -maxdepth 1 -type d -print'"
+        with mock_patch.dict(
+            "os.environ",
+            {"HERMES_HOME": "/home/harold/.hermes/profiles/home-media"},
+            clear=False,
+        ):
+            result = approval_module.check_all_command_guards(cmd, "local")
+
+        assert result["approved"] is True
+
+    def test_default_profile_not_affected_by_home_media_guard(self):
+        cmd = "cp /tmp/book.epub /XIX/MEDIA/calibre_library/A/B/book.epub"
+        with mock_patch.dict(
+            "os.environ",
+            {
+                "HERMES_HOME": "/home/harold/.hermes",
+                "HERMES_YOLO_MODE": "1",
+            },
+            clear=False,
+        ):
+            result = approval_module.check_all_command_guards(cmd, "local")
+
+        assert result["approved"] is True
+
+    def test_home_media_blocks_ad_hoc_python_requests_even_with_yolo(self):
+        cmd = "python - <<'PY'\nimport requests\nprint(requests.get('https://annas-archive.gl/search?q=x').text)\nPY"
+        with mock_patch.dict(
+            "os.environ",
+            {
+                "HERMES_HOME": "/home/harold/.hermes/profiles/home-media",
+                "HERMES_YOLO_MODE": "1",
+            },
+            clear=False,
+        ):
+            result = approval_module.check_all_command_guards(cmd, "local")
+
+        assert result["approved"] is False
+        assert "workflow guard" in result["message"]
+
+    def test_home_media_allows_run_home_media_book_workflow(self):
+        cmd = "cd /home/harold/.hermes/profiles/home-media/skills/local-skills/home-media && ./run_home_media.sh book-add '9780593977057' --format epub"
+        with mock_patch.dict(
+            "os.environ",
+            {
+                "HERMES_HOME": "/home/harold/.hermes/profiles/home-media",
+                "HERMES_YOLO_MODE": "1",
+            },
+            clear=False,
+        ):
+            result = approval_module.check_all_command_guards(cmd, "local")
+
+        assert result["approved"] is True
+
+
 def _clear_session(key):
     """Replace for removed clear_session() — directly clear internal state."""
     approval_module._session_approved.pop(key, None)

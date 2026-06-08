@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import unicodedata
+from pathlib import Path
 from typing import Optional
 from hermes_cli.config import cfg_get
 
@@ -310,6 +311,124 @@ def _sudo_stdin_block_result(description: str) -> dict:
             "attack vector. Set SUDO_PASSWORD in your .env file if the "
             "agent needs passwordless sudo, or run the sudo command "
             "manually in your own terminal."
+        ),
+    }
+
+
+# =========================================================================
+# Profile-specific hard guard: home-media Calibre library ownership
+# =========================================================================
+# Calibre owns `/XIX/MEDIA/calibre_library`. The home-media profile may read
+# that tree for triage, but it must never create/copy/move/download/delete files
+# there directly; all book changes must flow through staging + calibredb. This
+# guard is deliberately below the global catastrophic hardline list but above
+# yolo/approvals.mode=off, so a mistaken agent turn cannot bypass it.
+_CALIBRE_LIBRARY_PATH_RE = re.compile(r'/(?:xix)/media/calibre_library(?:/|\b)', re.IGNORECASE)
+_CALIBRE_DIRECT_WRITE_RE = re.compile(
+    r'\b(?:cp|mv|install|mkdir|touch|tee|rsync|scp|sftp|curl|wget|unzip|tar|rm|rmdir|python[23]?|perl|ruby|node|bash|sh|zsh|ksh)\b',
+    re.IGNORECASE,
+)
+_CALIBRE_FIND_WRITE_RE = re.compile(
+    r'\bfind\b[^;&|\n]*(?:-delete|-exec(?:dir)?\s+(?:/\S*/)?(?:rm|mv|cp|install)\b)',
+    re.IGNORECASE,
+)
+_CALIBRE_REDIRECT_WRITE_RE = re.compile(
+    r'(?:^|[^<])>>?\s*["\']?/(?:xix)/media/calibre_library(?:/|\b)',
+    re.IGNORECASE,
+)
+
+
+def _is_home_media_profile() -> bool:
+    """True when the current process is scoped to Harold's home-media profile."""
+    hermes_home = os.getenv("HERMES_HOME", "")
+    if not hermes_home:
+        return False
+    try:
+        return Path(hermes_home).name == "home-media" and Path(hermes_home).parent.name == "profiles"
+    except Exception:
+        return hermes_home.rstrip("/").endswith("/profiles/home-media")
+
+
+def _check_home_media_calibre_direct_write_guard(command: str) -> tuple[bool, str | None]:
+    """Block home-media profile direct writes into the Calibre library folder."""
+    if not _is_home_media_profile():
+        return (False, None)
+    normalized = _normalize_command_for_detection(command).lower()
+    if not _CALIBRE_LIBRARY_PATH_RE.search(normalized):
+        return (False, None)
+    if (
+        _CALIBRE_REDIRECT_WRITE_RE.search(normalized)
+        or _CALIBRE_DIRECT_WRITE_RE.search(normalized)
+        or _CALIBRE_FIND_WRITE_RE.search(normalized)
+    ):
+        return (True, "home-media direct write/delete under Calibre library; use /XIX/MEDIA/BOOKS/_staging plus book-import/calibredb evidence")
+    return (False, None)
+
+
+def _home_media_calibre_block_result(description: str) -> dict:
+    """Build the standard block result for home-media Calibre ownership guard."""
+    return {
+        "approved": False,
+        "hardline": True,
+        "message": (
+            f"BLOCKED (home-media Calibre guard): {description}. "
+            "Do not write, move, copy, download, or delete files directly under "
+            "/XIX/MEDIA/calibre_library from the home-media agent. Stage ebook "
+            "files under /XIX/MEDIA/BOOKS/_staging, import with book-import/"
+            "calibredb, verify JSON ok=true and verify.ok=true, then ask Marcus "
+            "or the user to handle any explicit rogue-folder deletion."
+        ),
+    }
+
+
+# =========================================================================
+# Profile-specific hard guard: home-media workflow bypass prevention
+# =========================================================================
+# The home-media profile has dedicated workflows for media/book operations.
+# A previous failure mode was the agent receiving a clean `manual_review_required`
+# / `fetch_not_enabled_for_source` result from `run_home_media.sh book-add`, then
+# drifting into raw Python `requests` snippets and arbitrary ebook-site scraping.
+# This guard blocks ad hoc network acquisition commands in that profile unless
+# they are launched through the workflow wrapper. It sits above yolo/approvals so
+# the runtime enforces the workflow contract even when the prompt is ignored.
+_HOME_MEDIA_WORKFLOW_WRAPPER_RE = re.compile(r'\brun_home_media\.sh\b', re.IGNORECASE)
+_HOME_MEDIA_AD_HOC_NETWORK_RE = re.compile(
+    r'(?:\b(?:curl|wget)\b|\bpython[23]?\b[\s\S]{0,400}\b(?:requests|urllib|httpx|aiohttp)\b)',
+    re.IGNORECASE,
+)
+_HOME_MEDIA_EBOOK_SOURCE_RE = re.compile(
+    r'(?:annas-archive|libgen|library\s*genesis|epub\.pub|z-lib|zlibrary|oceanofpdf|pdfdrive)',
+    re.IGNORECASE,
+)
+
+
+def _check_home_media_workflow_bypass_guard(command: str) -> tuple[bool, str | None]:
+    """Block home-media ad hoc network/download commands outside workflows."""
+    if not _is_home_media_profile():
+        return (False, None)
+    normalized = _normalize_command_for_detection(command)
+    if _HOME_MEDIA_WORKFLOW_WRAPPER_RE.search(normalized):
+        return (False, None)
+    if _HOME_MEDIA_AD_HOC_NETWORK_RE.search(normalized):
+        return (True, "home-media ad hoc network/download command; use run_home_media.sh workflow JSON instead")
+    if _HOME_MEDIA_EBOOK_SOURCE_RE.search(normalized):
+        return (True, "home-media ad hoc ebook source probing; use book-search/book-add workflow JSON instead")
+    return (False, None)
+
+
+def _home_media_workflow_bypass_block_result(description: str) -> dict:
+    """Build the standard block result for home-media workflow bypasses."""
+    return {
+        "approved": False,
+        "hardline": True,
+        "message": (
+            f"BLOCKED (home-media workflow guard): {description}. "
+            "Do not use raw curl/wget/Python requests, ad hoc scraping, or "
+            "direct ebook-source probing from the home-media agent. Run "
+            "./run_home_media.sh book-search or ./run_home_media.sh book-add "
+            "from the skill directory and report the returned JSON. If the "
+            "workflow returns manual_review_required or fetch_not_enabled_for_source, "
+            "stop and report that blocker."
         ),
     }
 
@@ -943,6 +1062,16 @@ def check_dangerous_command(command: str, env_type: str,
         logger.warning("Hardline block: %s (command: %s)", hardline_desc, command[:200])
         return _hardline_block_result(hardline_desc)
 
+    is_calibre_direct_write, calibre_desc = _check_home_media_calibre_direct_write_guard(command)
+    if is_calibre_direct_write:
+        logger.warning("Home-media Calibre guard block: %s (command: %s)", calibre_desc, command[:200])
+        return _home_media_calibre_block_result(calibre_desc or "direct Calibre library write")
+
+    is_home_media_bypass, home_media_bypass_desc = _check_home_media_workflow_bypass_guard(command)
+    if is_home_media_bypass:
+        logger.warning("Home-media workflow guard block: %s (command: %s)", home_media_bypass_desc, command[:200])
+        return _home_media_workflow_bypass_block_result(home_media_bypass_desc or "workflow bypass")
+
     # --yolo: bypass all approval prompts. Gateway /yolo is session-scoped;
     # CLI --yolo remains process-scoped via the env var for local use.
     if _YOLO_MODE_FROZEN or is_current_session_yolo_enabled():
@@ -1071,6 +1200,16 @@ def check_all_command_guards(command: str, env_type: str,
     if is_hardline:
         logger.warning("Hardline block: %s (command: %s)", hardline_desc, command[:200])
         return _hardline_block_result(hardline_desc)
+
+    is_calibre_direct_write, calibre_desc = _check_home_media_calibre_direct_write_guard(command)
+    if is_calibre_direct_write:
+        logger.warning("Home-media Calibre guard block: %s (command: %s)", calibre_desc, command[:200])
+        return _home_media_calibre_block_result(calibre_desc or "direct Calibre library write")
+
+    is_home_media_bypass, home_media_bypass_desc = _check_home_media_workflow_bypass_guard(command)
+    if is_home_media_bypass:
+        logger.warning("Home-media workflow guard block: %s (command: %s)", home_media_bypass_desc, command[:200])
+        return _home_media_workflow_bypass_block_result(home_media_bypass_desc or "workflow bypass")
 
     # == Sudo stdin guard ==
     # Like the hardline floor above, this is unconditional: there is never a

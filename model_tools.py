@@ -36,6 +36,65 @@ logger = logging.getLogger(__name__)
 
 
 # =============================================================================
+# Profile-specific tool dispatch guards
+# =============================================================================
+
+_HOME_MEDIA_BLOCKED_TOOLS = {
+    "read_file", "write_file", "patch", "search_files",
+    "execute_code", "web_search", "web_extract", "delegate_task",
+    "browser_navigate", "browser_snapshot", "browser_click", "browser_type",
+    "browser_scroll", "browser_back", "browser_press", "browser_get_images",
+    "browser_vision", "browser_console",
+}
+
+
+def _is_home_media_profile() -> bool:
+    hermes_home = os.getenv("HERMES_HOME", "")
+    if not hermes_home:
+        return False
+    try:
+        from pathlib import Path
+        path = Path(hermes_home)
+        return path.name == "home-media" and path.parent.name == "profiles"
+    except Exception:
+        return hermes_home.rstrip("/").endswith("/profiles/home-media")
+
+
+def _home_media_dev_tools_allowed() -> bool:
+    return os.getenv("HERMES_HOME_MEDIA_DEV_TOOLS", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _home_media_tool_block_message(function_name: str, function_args: Dict[str, Any]) -> Optional[str]:
+    """Hard-stop home-media operator profile from drifting into debug/scrape mode.
+
+    The home-media gateway is an operator surface. For book/media requests it
+    should run the workflow wrapper and report JSON, not inspect source files,
+    search the web, spawn subagents, or write one-off Python/network code.
+    Marcus/developer sessions can still do maintenance outside the home-media
+    profile, or by setting HERMES_HOME_MEDIA_DEV_TOOLS=1 explicitly.
+    """
+    if not _is_home_media_profile() or _home_media_dev_tools_allowed():
+        return None
+    if function_name in _HOME_MEDIA_BLOCKED_TOOLS:
+        return (
+            "BLOCKED (home-media operator guard): this profile cannot use "
+            f"{function_name}. Use ./run_home_media.sh workflows only, summarize "
+            "their JSON, and stop on manual_review_required/fetch_not_enabled_for_source. "
+            "Ask Marcus to debug implementation from the main profile."
+        )
+    if function_name == "terminal":
+        command = str((function_args or {}).get("command", ""))
+        if "run_home_media.sh" not in command:
+            return (
+                "BLOCKED (home-media operator guard): terminal commands in this "
+                "profile must go through ./run_home_media.sh. Do not run ad hoc "
+                "find/grep/python/curl/system commands. Ask Marcus to debug from "
+                "the main profile."
+            )
+    return None
+
+
+# =============================================================================
 # Async Bridging  (single source of truth -- used by registry.dispatch too)
 # =============================================================================
 
@@ -766,6 +825,11 @@ def handle_function_call(
     """
     # Coerce string arguments to their schema-declared types (e.g. "42"→42)
     function_args = coerce_tool_args(function_name, function_args)
+
+    home_media_block = _home_media_tool_block_message(function_name, function_args)
+    if home_media_block is not None:
+        logger.warning("Home-media operator guard blocked tool %s", function_name)
+        return json.dumps({"error": home_media_block}, ensure_ascii=False)
 
     try:
         if function_name in _AGENT_LOOP_TOOLS:
